@@ -240,9 +240,40 @@ def organic_text(row):
 LIST_NOT_CONFIRMED = "they are not on the page we were given, and nothing shows that page is Google's real one"
 
 
-def organic_unread(rank, results, their_site, list_confirmed=False):
+# A PAGE-ONE SITE WITH THEIR NAME IN ITS ADDRESS THAT IS NOT THE ONE ON THEIR GOOGLE LISTING may still be theirs (Welton
+# 2026-12-16, the standing rule: their name without their own address is can't tell, never missing). The case: Caterer Family
+# Funerals, Flushing MI: the listing still names the old owner's website, rossellfh.com, and catererfamily.com was #1 and #3.
+# Not their name: trade words, the words of the search and town (`place`), a state, and the place a franchise adds after
+# "of" or a dash ("Interim HealthCare of Cincinnati" is not cincinnatihomecareinc.com).
+_STATE_WORDS = set("""alabama alaska arizona arkansas california carolina colorado connecticut dakota delaware florida
+georgia hawaii idaho illinois indiana iowa kansas kentucky louisiana maine maryland massachusetts michigan minnesota
+mississippi missouri montana nebraska nevada hampshire jersey mexico york ohio oklahoma oregon pennsylvania rhode island
+tennessee texas utah vermont virginia washington wisconsin wyoming""".split())
+OTHER_SITE = "a page-one website has their name in its address but is not the website on their Google listing; may be theirs"
+
+
+def other_site(results, business, their_site, place=""):
+    """The position of the first page-one result on another website whose address has a word of their name, or None."""
+    import pack_identity
+    skip = _STATE_WORDS | set(re.findall(r"[a-z0-9]+", (place or "").lower()))
+    name = re.split(r"\s+of\s+|\s+[-\u2013|]\s+", business or "", maxsplit=1)[0]
+    words = [w for w in pack_identity._agree_tokens(name) if len(w) >= 4 and w not in skip
+             and pack_identity._is_distinctive(w, tokens=pack_identity.PRECALL_MATCH_TOKENS)]
+    for r in results or []:
+        host = _site(r.get("domain") or r.get("url") or "")
+        if not r.get("hidden") and any(w in re.sub(r"[^a-z0-9]", "", host.lower()) for w in words) \
+                and not on_their_site(host, their_site):
+            return r.get("position")
+    return None
+
+
+def organic_unread(rank, results, their_site, list_confirmed=False, business="", place=""):
     """{"organic_error", "organic_maybe"} for one search's organic results."""
     out = _organic_unread(rank, results, their_site)
+    if not rank and not out["organic_error"]:
+        maybe = other_site(results, business, their_site, place)
+        if maybe:
+            return {"organic_error": OTHER_SITE, "organic_maybe": maybe}
     if not rank and not list_confirmed and not out["organic_error"]:
         out["organic_error"] = LIST_NOT_CONFIRMED
     return out
@@ -775,6 +806,22 @@ def agreed(rows):
     return None
 
 
+def _map_alone(row):
+    """One look with its regular results taken out: couldn't check, nothing below the map compared or printed."""
+    return row if failed(row) else dict(row, rank=None, organic_error=LIST_NOT_CONFIRMED, organic_maybe=None, top_3=[],
+                                        above=[])
+
+
+def agreed_map(rows):
+    """The looks split because only ONE of them got Google's corrected list (corrected_results.py): its list never
+    matches a swapped one, and the split threw a good map answer away with it (the Engram scan of 2026-12-16). The map
+    is not swapped, so it is judged alone and the regular results read couldn't check. Two corrected lists that differ
+    are still a split, and so are looks with no corrected list at all: both as before."""
+    if sum(bool(r and r.get("list_confirmed")) for r in rows) != 1:
+        return None
+    return agreed([_map_alone(r) for r in rows])
+
+
 def double_read(run_one, key, *point, split=SPLIT_READS):
     """(label, row) for one search, read as Welton ruled. run_one(key, *point) -> (label, row) is one read; `point`
     is the office's (lat, lng) for an office search, nothing for the town's center, and `split` names that point in
@@ -789,7 +836,7 @@ def double_read(run_one, key, *point, split=SPLIT_READS):
     row = agreed(rows)
     if row is None:
         rows.append(run_one(key, *point)[1])
-        row = agreed(rows)
+        row = agreed(rows) or agreed_map(rows)
     if row is None:
         return label, {"query": next((r.get("query") for r in rows if r and r.get("query")), None),
                        "rank": None, "top_3": [], "ads": [], "error": split % len(rows), "reads": len(rows)}

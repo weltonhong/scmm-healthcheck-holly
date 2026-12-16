@@ -118,6 +118,7 @@ def get_scrapingbee_key():
 import name_matcher  # noqa: E402  (sibling module on sys.path)
 import map_identity  # noqa: E402  (which map card is the prospect)
 import measured  # noqa: E402  (a result is theirs only on their own website)
+import corrected_results  # noqa: E402  (the regular results, corrected: Welton 2026-12-16)
 
 
 STOPWORDS = {"&", "and", "the", "of", "inc", "llc", "co", "corp", "company"}
@@ -679,6 +680,9 @@ def fetch_serp_google_api(query, city, api_key, timeout=120, latlng=None):
         "latitude": coords[0],
         "longitude": coords[1],
     }
+    # The map, the ads and the town line come from this page; its regular results are replaced by the corrected list,
+    # bought at the same moment from the same point (corrected_results.py, Welton 2026-12-16).
+    corrected = corrected_results.start(query, coords, api_key)
     r = requests.get(GOOGLE_API_URL, params=params, timeout=timeout)
     if r.status_code != 200:
         raise RuntimeError(
@@ -697,7 +701,7 @@ def fetch_serp_google_api(query, city, api_key, timeout=120, latlng=None):
     # Tests: test_booth_empty_is_couldnt_check.py.
     if not d.get("organic_results"):
         raise RuntimeError("search came back with an empty page one")
-    return d
+    return corrected_results.apply(d, corrected)
 
 
 def _host(v):
@@ -846,8 +850,11 @@ def run_google_api(business, domain, city, queries, api_key, own_cids=(), latlng
                 "query": q,
                 "rank": rank,
                 "results": results,
-                # No website to compare: nothing on the page can be called theirs.
-                **measured.organic_unread(rank, results, domain),
+                # No website to compare: nothing on the page can be called theirs. A miss counts only on a corrected list.
+                **measured.organic_unread(rank, results, domain, list_confirmed=corrected_results.proven(d),
+                                          business=business, place="%s %s" % (q, city)),
+                "list_confirmed": corrected_results.proven(d),
+                **({"not_corrected": d["not_corrected"]} if d.get("not_corrected") else {}),
                 "ads": ads_from_api(d),
                 # An empty pack gets a second opinion before anything is
                 # said about it. See confirm_empty_pack.

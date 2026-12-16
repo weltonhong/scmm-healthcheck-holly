@@ -647,6 +647,7 @@ def check_seo_per_city(business, website, cities, state, own_cids=(), listings=(
             # No website to compare: no result can be called theirs (scripts/measured.py).
             "organic_error": match.get("organic_error"),
             "organic_maybe": match.get("organic_maybe"),
+            "list_confirmed": bool(match.get("list_confirmed")),
             "top_3": top_3,
             # Nobody is named above them off a list that is not proven to be Google's real one (measured, SWAPPED RESULTS).
             "above": above if match.get("list_confirmed") and not (match.get("organic_error") or match.get("organic_maybe")) else [],
