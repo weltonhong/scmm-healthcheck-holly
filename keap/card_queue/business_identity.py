@@ -667,6 +667,25 @@ def evidence_words(a, b, city, state, ignore=()):
 ONE_WORD_CANT_TELL = "CAN'T TELL which listing is theirs"
 
 
+# A FRANCHISE ALIAS IS THE BRAND'S NAME, NOT A DIFFERENT ONE (Welton 2026-11-02). "PCAH of Cary" in Keap is "Preferred
+# Care at Home of Cary" on Google; the name rule saw no shared word and refused all 46 "PCAH of ..." contacts. The
+# aliases come from the ONE franchise list the brief uses (pre-call-research/references/franchise_restrictions.json,
+# read through franchise_offer.expand_alias), as whole words only. Nothing else is loosened: the phone or the street
+# must still agree. A copy of this file without the franchise list beside it (the booth apps) expands nothing, so
+# every verdict there is what it was. Pinned by test_business_identity_alias.py.
+_FRANCHISE_SCRIPTS = Path(__file__).resolve().parents[2] / "my-skills" / "pre-call-research" / "scripts"
+
+
+def _expand_alias(name):
+    try:
+        if str(_FRANCHISE_SCRIPTS) not in sys.path and _FRANCHISE_SCRIPTS.is_dir():
+            sys.path.append(str(_FRANCHISE_SCRIPTS))
+        import franchise_offer
+        return franchise_offer.expand_alias(name)
+    except Exception:
+        return name or ""
+
+
 def match_business(keap_name, google_name, google_address, city, state,
                    geocode=None, keap_street="", keap_phone="", google_phone=""):
     """(True|False, reason). The reason goes in the receipt and the report.
@@ -678,6 +697,8 @@ def match_business(keap_name, google_name, google_address, city, state,
     different business ("Caring Touch Inc." = "Touch Companies Wellness Center & Day Spa"); receipt
     ops/receipts/20261029T062000_one-word-match-measure.txt."""
     ignore = state_words(state)          # a state inside the company name is not a name
+    shown_keap, shown_google = keap_name, google_name          # the reasons quote the names as written
+    keap_name, google_name = _expand_alias(keap_name), _expand_alias(google_name)
     rel = name_relation(keap_name, google_name, ignore=ignore)
     if rel is None:
         # THE ONE LOOSENING (Welton, 2026-09-24). A franchise whose territory
@@ -688,7 +709,7 @@ def match_business(keap_name, google_name, google_address, city, state,
         place = set(ignore) | set(normalise(city))
         if keap_street and same_street(keap_street, google_address)                 and brand_agrees(keap_name, google_name, ignore, place):
             return True, "same business, same street address (%s)" % street_of(google_address)
-        return False, "a different business (%r is not %r)" % (google_name, keap_name)
+        return False, "a different business (%r is not %r)" % (shown_google, shown_keap)
     # EVERY MATCH NEEDS THE PHONE OR THE STREET (Welton 2026-10-29, standing ruling 3: a name alone never identifies
     # a business). The names agreeing is where the question starts, never the answer. Measured before the change:
     # of 2,205 prospects the old matcher matched on saved ranking pages, 1,858 keep a match on the phone or the street
@@ -713,4 +734,4 @@ def match_business(keap_name, google_name, google_address, city, state,
             pl = " ".join(w for w in normalise(keap_name) if w in where)
             said = ("only the place name %r" % pl) if not sw else (said + " and the place name %r" % pl)
     return False, ("%s: %r and %r share %s, and neither the phone nor the street agrees"
-                   % (ONE_WORD_CANT_TELL, keap_name, google_name, said))
+                   % (ONE_WORD_CANT_TELL, shown_keap, shown_google, said))

@@ -139,7 +139,7 @@ VERTICAL_CONFIG = {
         ],
         "vertical_plural": "home health agencies",
         "outcome_qs": [
-            "that's affecting how many referrals you convert?",
+            "that's affecting how many of those referrals turn into patients?",
             "patients discharged from the hospital are finding you?",
             "referral sources understand what makes your care different?",
         ],
@@ -480,6 +480,10 @@ def main():
     # or why there is none. Without --latlng every search goes out with words only and "places_pin" says why.
     parser.add_argument("--latlng", default="", help="LAT,LNG: pin the Places searches here (50 km bias)")
     parser.add_argument("--pin-from", default="", help="where --latlng came from, or why there is no place")
+    # Home care Email 6's scan only (Welton 2026-11-16): JSON {company, phone, street, zip, city}. Their listing is
+    # then picked by the Email 6 first check's own rule (batch_email6.scan_listing_theirs), not the shared one.
+    # Quick Intel and the booth apps never pass it, and keep business_identity.match_business unchanged.
+    parser.add_argument("--email6-agency", default="", help="Email 6 scan only: the agency, as JSON")
     args = parser.parse_args()
     global _RAW
     _RAW = []          # every Places request this lookup sends and Google's whole answer, printed as "places_raw"
@@ -519,10 +523,20 @@ def main():
         sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..",
                                         "keap", "card_queue"))
         import business_identity
+        email6 = None
+        if args.email6_agency:
+            sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
+                                            "where-are-you-homecare", "email6"))
+            import batch_email6
+            email6 = json.loads(args.email6_agency)
         for cand in target_results:
-            ok, why = business_identity.match_business(
-                args.business, cand.get("name") or "", cand.get("address") or "", args.city, args.state,
-                keap_street=args.street, keap_phone=args.phone, google_phone=cand.get("phone") or "")
+            if email6 is not None:
+                ok, why = batch_email6.scan_listing_theirs(email6, cand.get("name") or "", cand.get("address") or "",
+                                                           cand.get("phone") or "")
+            else:
+                ok, why = business_identity.match_business(
+                    args.business, cand.get("name") or "", cand.get("address") or "", args.city, args.state,
+                    keap_street=args.street, keap_phone=args.phone, google_phone=cand.get("phone") or "")
             if ok:
                 target, target_check = cand, why
                 break

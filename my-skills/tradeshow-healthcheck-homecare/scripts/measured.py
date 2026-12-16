@@ -231,8 +231,24 @@ def organic_text(row):
     return "Couldn't check this search"
 
 
-def organic_unread(rank, results, their_site):
+# SWAPPED RESULTS (Welton 2026-12-16: "never say someone is absent from a page we could not confirm"). Since 2026-11-16
+# Google hands automated searches a page whose regular results are swapped for directory pages, and the prospect's own
+# website is missing from it: they were on 27 of 50 test searches as ScrapingBee sold the page and on 41 of 50 repaired
+# (ops/receipts/20261216T020000_precall-organic-three-way-test.txt). Nothing in ScrapingBee's answer says which page it
+# is, so their absence from it is couldn't check. Being on it is real: "page one" stands. Who stands above them is not
+# named. The map is not swapped. list_confirmed is True only for a source that proves its list; ScrapingBee never does.
+LIST_NOT_CONFIRMED = "they are not on the page we were given, and nothing shows that page is Google's real one"
+
+
+def organic_unread(rank, results, their_site, list_confirmed=False):
     """{"organic_error", "organic_maybe"} for one search's organic results."""
+    out = _organic_unread(rank, results, their_site)
+    if not rank and not list_confirmed and not out["organic_error"]:
+        out["organic_error"] = LIST_NOT_CONFIRMED
+    return out
+
+
+def _organic_unread(rank, results, their_site):
     if not _site(their_site):
         return {"organic_error": "no website for the business to compare results with", "organic_maybe": None}
     if rank:

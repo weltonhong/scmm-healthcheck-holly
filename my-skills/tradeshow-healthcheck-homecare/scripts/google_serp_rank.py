@@ -890,6 +890,7 @@ def run_scrapingbee(business, domain, city, queries, api_key):
                 "rank": rank,
                 "results": results,
                 "ads": ads,
+                **measured.organic_unread(rank, results, domain),
                 "local_pack": local_pack,
             })
         except Exception as e:
@@ -1097,6 +1098,7 @@ def run_playwright(business, domain, city, queries):
             local_pack = parse_local_pack_from_html(html, business)
             out["queries"].append({
                 "query": q, "rank": rank, "results": results, "ads": ads,
+                **measured.organic_unread(rank, results, domain),
                 "local_pack": local_pack,
             })
 

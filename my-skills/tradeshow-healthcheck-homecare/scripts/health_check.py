@@ -426,7 +426,14 @@ def parse_places(data):
 # ----------------------------- check functions -----------------------------
 
 
-def check_google_intel(business, city, state, phone="", pin=None):
+# The search words and the listing lookup's vertical. The booth apps always use home care. Only the Where Are You
+# scorecard engine (where-are-you-homecare/email6) changes them, for the funeral home Email 2 (Welton 2026-11-17:
+# "It's the funeral home version of the home care Email 6 card. Reuse the same engine"). See email6/vertical.py.
+QUERY_WORDS = "home care"
+INTEL_VERTICAL = "home care"
+
+
+def check_google_intel(business, city, state, phone="", pin=None, email6_agency=None):
     """Wrap quick-intel/google_intel.py for target + competitor data."""
     repo_root = SCRIPT_DIR.parents[2]
     intel_script = repo_root / "my-skills" / "quick-intel" / "scripts" / "google_intel.py"
@@ -439,12 +446,15 @@ def check_google_intel(business, city, state, phone="", pin=None):
                 "--state", state,
                 # The prospect's phone confirms their own listing (Welton 2026-10-29).
                 *(["--phone", phone] if phone else []),
+                # Home care Email 6 only (Welton 2026-11-16): their listing is picked by the Email 6 first check's own
+                # rule (where-are-you-homecare/email6/batch_email6.scan_listing_theirs). The booth apps pass none.
+                *(["--email6-agency", json.dumps(email6_agency)] if email6_agency else []),
                 "--town-fallback",
                 # The town's place, so Google answers for the town and not for wherever this runs (Welton
                 # 2026-10-29); without one the lookup searches with words only and records why.
                 *(["--latlng", "%s,%s" % tuple((pin or {}).get("at"))] if (pin or {}).get("pinned") else []),
                 "--pin-from", (pin or {}).get("from") or (pin or {}).get("why") or "no place passed to the scan",
-                "--vertical", "home care",
+                "--vertical", INTEL_VERTICAL,
             ],
             capture_output=True, text=True, timeout=30
         )
@@ -551,7 +561,7 @@ def check_seo_per_city(business, website, cities, state, own_cids=(), listings=(
     serp_script = SCRIPT_DIR / "google_serp_rank.py"
 
     def run_one(city, latlng=None):
-        query = f"home care {city} {state}"
+        query = f"{QUERY_WORDS} {city} {state}"
         try:
             result = subprocess.run(
                 [
@@ -638,7 +648,8 @@ def check_seo_per_city(business, website, cities, state, own_cids=(), listings=(
             "organic_error": match.get("organic_error"),
             "organic_maybe": match.get("organic_maybe"),
             "top_3": top_3,
-            "above": [] if match.get("organic_error") or match.get("organic_maybe") else above,
+            # Nobody is named above them off a list that is not proven to be Google's real one (measured, SWAPPED RESULTS).
+            "above": above if match.get("list_confirmed") and not (match.get("organic_error") or match.get("organic_maybe")) else [],
             "ads": raw_ads,
             "local_pack": match.get("local_pack") or {
                 "rank": None, "in_3_pack": False, "top_3": []
@@ -1057,7 +1068,7 @@ def print_section(label, body):
 # ----------------------------- main -----------------------------
 
 
-def run_health_check(business, cities, state, listing=None, phone="", pin=None):
+def run_health_check(business, cities, state, listing=None, phone="", pin=None, email6_agency=None):
     """cities: list of city names (1-3). First entry is the home city."""
     api_key = get_google_api_key()
     if not api_key:
@@ -1086,7 +1097,7 @@ def run_health_check(business, cities, state, listing=None, phone="", pin=None):
         phone = listing.get("phone") or ""
     # pin: the "Is this your address?" lookup's pin record (state_check.town_pin), reused so the scan's Places
     # searches are pinned to the same place; None means the caller looked no town up (Welton 2026-10-29).
-    intel = check_google_intel(business, home_city, state, phone=phone, pin=pin)
+    intel = check_google_intel(business, home_city, state, phone=phone, pin=pin, email6_agency=email6_agency)
     if listing is not None:
         # The booth app asked the rep "Is this your address?" (scripts/listing_confirm.py).
         # Not confirmed: nothing is taken from Google's first answer for the name.

@@ -295,7 +295,7 @@ def count_gaps(results):
         # An unscanned city is not a gap.
         if not pack_c.get("error") and not pack_c.get("in_3_pack"):
             n += 1
-        if not seo_c.get("error"):
+        if not seo_c.get("error") and not measured.organic_failed(seo_c):
             rank = seo_c.get("rank")
             if rank is None or rank > 10:
                 n += 1

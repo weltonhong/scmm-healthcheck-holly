@@ -64,7 +64,8 @@ def town_lookup(city, state):
     if not at:
         return None, "the town lookup placed nothing for %s, %s (%s)" % (city, state, town_place.why(rec)), rec
     if rec["result"] == "cached":
-        how = "%s, remembered on %s (%s, %s)" % (_SOURCE[rec["source"]], rec["cached_in"], city, state)
+        how = "%s, remembered %s %s (%s, %s)" % (_SOURCE[rec["source"]], "on" if rec["cached_in"] == "this server" else "in",
+                                                 rec["cached_in"], city, state)
     else:
         how = "%s (%s, %s)" % (_SOURCE[rec["source"]], city, state)
     return tuple(at), how, rec
