@@ -15,6 +15,11 @@ separately into each app"). Two routes, in this order:
   shared  the booth search service (booth-search/app.py), the one place that holds the login for the apps. A request is
           signed with a key made from SCRAPINGBEE_API_KEY, which every app already has; the key itself is never sent.
 
+THE BOOTH SCAN ASKS DATAFORSEO FIRST (Welton 2026-12-16: "the faster booth version with DataForSEO first and ScrapingBee
+only on a refused search"). Its one answer carries the map, the ads and the corrected list, in about 9 seconds against 53
+(ops/receipts/20261216T080004_booth-supplier-pair-test.txt): page() below, used by google_serp_rank.fetch_booth. The email
+cards still buy both, because they rest on the "searched from" town only ScrapingBee prints.
+
 This file is the same, byte for byte, in all five booth tools (each deploys from its own repo): test_corrected_results.py.
 """
 import base64
@@ -22,6 +27,7 @@ import hashlib
 import hmac
 import json
 import os
+import queue
 import re
 import threading
 import time
@@ -36,6 +42,12 @@ WAIT_S = 3
 DEADLINE_S = 50          # about what the ScrapingBee page takes now, so a booth scan is not held up; the Email 6 runner's
                          # own searches try longer (the booth gives one search 120 seconds in all)
 ONE_TRY_S = 45
+# A REFUSED TRY HANGS, A GOOD ONE IS QUICK (2026-12-16, ops/receipts/20261216T113757_booth-stuck-search-variants.txt): on four
+# searches that kept failing, 11 of 24 tries answered, nearly all in 3 to 7 seconds, and a refusal took about 16. So a try
+# that has not answered in HEDGE_S gets company instead of being waited out; the first answer is used. A refusal is free.
+HEDGE_S = 6
+HEDGE_N = 2              # more tries each time
+IN_FLIGHT = 7            # never more than this at once for one search
 NO_CONNECTION_TRIES = 3  # nothing answering at the address: three tries, so a booth scan is not held up for it
 
 
@@ -112,44 +124,104 @@ def to_list(items):
     return out, put_back
 
 
-def fetch(query, lat, lng, bee_key="", deadline=None):
-    """The corrected list: {"organic_results", "repaired", "tries", "route"}. Raises NotCorrected, saying why."""
+def _buy(query, lat, lng, bee_key="", deadline=None, refused=None, stop=None):
+    """(items, tries, route): everything on the page DataForSEO read. Raises NotCorrected, saying why. refused() is
+    called each time a try comes back without an answer; stop() True ends the tries (another supplier answered)."""
     how = route(bee_key)
     if not how:
         raise NotCorrected("no way to buy the corrected list here")
     end = time.monotonic() + (DEADLINE_S if deadline is None else deadline)
-    why, tries, dead = "no time", 0, 0
-    while time.monotonic() < end:
-        tries += 1
+    why, tries, dead, flying, back = "no time", 0, 0, 0, queue.Queue()
+
+    def one(left):
         try:
-            r = _ask(how, query, lat, lng, bee_key, max(5, min(ONE_TRY_S, end - time.monotonic())))
-            d = r.json() if r.status_code == 200 else None
-        except Exception as e:                                           # noqa: BLE001  the kind only: never a header
-            d, why = None, "request failed (%s)" % type(e).__name__
-            dead += isinstance(e, requests.ConnectionError) and not isinstance(e, requests.Timeout)
+            r = _ask(how, query, lat, lng, bee_key, max(5, min(ONE_TRY_S, left)))
+            back.put((r.status_code, r.json() if r.status_code == 200 else None))
+        except Exception as e:                                           # noqa: BLE001  judged below
+            back.put((e, None))
+
+    start_at, n = time.monotonic(), 1
+    while time.monotonic() < end and not (stop and stop()):
+        now = time.monotonic()
+        if now >= start_at:
+            for _ in range(min(n, IN_FLIGHT - flying)):
+                tries, flying = tries + 1, flying + 1
+                threading.Thread(target=one, args=(end - now,), daemon=True).start()
+            start_at, n = now + HEDGE_S, HEDGE_N
+        try:
+            got, d = back.get(timeout=max(0.01, min(start_at, end) - time.monotonic()))
+        except queue.Empty:
+            continue
+        flying -= 1
+        if isinstance(got, Exception):                                   # the kind only: never a header
+            why = "request failed (%s)" % type(got).__name__
+            dead += isinstance(got, requests.ConnectionError) and not isinstance(got, requests.Timeout)
             if dead >= NO_CONNECTION_TRIES:
                 break
-        else:
-            if d is None:
-                why = "HTTP %s" % r.status_code
-                if 400 <= r.status_code < 500:
-                    raise NotCorrected("%s route: %s" % (how, why))      # a refusal does not change on its own
-        if isinstance(d, dict):
+            n = 1                                                        # nothing there: no crowd
+        elif got != 200:
+            why = "HTTP %s" % got
+            if 400 <= got < 500:
+                raise NotCorrected("%s route: %s" % (how, why))          # a refusal does not change on its own
+        elif isinstance(d, dict):
             task = (d.get("tasks") or [{}])[0] or {}
             code = task.get("status_code") or d.get("status_code")
             if code == 20000:
-                res = (task.get("result") or [None])[0] or {}
-                found, put_back = to_list(res.get("items"))
-                if found and put_back:
-                    return {"organic_results": found, "repaired": put_back, "tries": tries, "route": how}
-                raise NotCorrected("nothing on the page shows it was corrected" if found else "an empty page one")
+                return ((task.get("result") or [None])[0] or {}).get("items") or [], tries, how
             why = "DataForSEO %s" % code
             if code not in RETRY:
                 raise NotCorrected(why)
-        if time.monotonic() + WAIT_S >= end:
-            break
-        time.sleep(WAIT_S)
+        if refused:
+            refused()
+        if not flying:
+            start_at, n = min(start_at, time.monotonic() + WAIT_S), 1
     raise NotCorrected("%s, after %d tries" % (why, tries))
+
+
+def fetch(query, lat, lng, bee_key="", deadline=None):
+    """The corrected list: {"organic_results", "repaired", "tries", "route"}. Raises NotCorrected, saying why."""
+    items, tries, how = _buy(query, lat, lng, bee_key, deadline)
+    found, put_back = to_list(items)
+    if found and put_back:
+        return {"organic_results": found, "repaired": put_back, "tries": tries, "route": how}
+    raise NotCorrected("nothing on the page shows it was corrected" if found else "an empty page one")
+
+
+_AD_LABEL = re.compile(r"\s{2,}My Ad Center\s*$")
+
+
+def _ad(i):
+    """One ad in the page's own shape. Google hides many ad links behind its own address ("google.com/goto?..."); the
+    address it PRINTS on the ad is the advertiser's, so that decides whose ad it is. Neither: no site, whose is unknown."""
+    url, site = i.get("url") or "", (i.get("domain") or "").lower()
+    if site in ("google.com", "www.google.com"):
+        m = re.match(r"\s*(https?://[^\s/\u203a\u00bb>]+)", i.get("breadcrumb") or "", re.I)
+        url = m.group(1) if m else ""
+        site = re.sub(r"^https?://", "", url, flags=re.I).lower()
+    return {"title": i.get("title") or "", "domain": site, "url": url}
+
+
+def _paid_card(i):
+    """A card Google sold: marked is_paid, or its own words start "Sponsored"."""
+    return bool(i.get("is_paid")) or (i.get("description") or "").lstrip().lower().startswith("sponsored")
+
+
+def page(query, lat, lng, bee_key="", deadline=None, refused=None, stop=None):
+    """The whole page from DataForSEO, in the shape of ScrapingBee's: the map, the ads and the regular results. repaired 0
+    means nothing proves the list, so a miss on it is couldn't check; the map and the ads stand (they are not swapped).
+    An empty page one is a failed search, as it always was (Welton 2026-10-20).
+    A card Google sold at the top of the map is marked is_paid: it is an ad, not a map position, so it is left out of
+    the map and the cards under it keep their real places (recorded 2026-12-16, "home care Salinas CA")."""
+    items, tries, how = _buy(query, lat, lng, bee_key, deadline, refused, stop)
+    found, put_back = to_list(items)
+    if not found:
+        raise NotCorrected("an empty page one")
+    cards = [{"title": _AD_LABEL.sub("", i.get("title") or "").strip(), "cid": i.get("cid")}
+             for i in items if i.get("type") == "local_pack" and not _paid_card(i)]
+    return {"organic_results": found, "repaired": put_back, "tries": tries, "corrected_by": how,
+            "local_results": cards, "top_ads": [_ad(i) for i in items if i.get("type") == "paid"],
+            "page_from": "DataForSEO",
+            **({} if put_back else {"not_corrected": "nothing on the page shows it was corrected"})}
 
 
 def start(query, coords, bee_key=""):

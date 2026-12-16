@@ -31,11 +31,13 @@ Output: JSON to stdout
 
 import argparse
 import base64
+import html
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -673,16 +675,22 @@ def fetch_serp_google_api(query, city, api_key, timeout=120, latlng=None):
         raise RuntimeError(
             "geocode failed for %r; refusing to run an untargeted search "
             "and report it as a city result" % (city,))
+    # The map, the ads and the town line come from this page; its regular results are replaced by the corrected list,
+    # bought at the same moment from the same point (corrected_results.py, Welton 2026-12-16).
+    corrected = corrected_results.start(query, coords, api_key)
+    return corrected_results.apply(_bee_page(query, coords, api_key, timeout), corrected)
+
+
+def _bee_page(query, coords, api_key, timeout):
+    """One page from ScrapingBee, or RuntimeError saying why."""
     params = {
         "api_key": api_key,
         "search": query,
         "country_code": "us",
         "latitude": coords[0],
         "longitude": coords[1],
+        "add_html": "true",          # Google's own page beside the list: the only place its "Sponsored" label is (drop_paid)
     }
-    # The map, the ads and the town line come from this page; its regular results are replaced by the corrected list,
-    # bought at the same moment from the same point (corrected_results.py, Welton 2026-12-16).
-    corrected = corrected_results.start(query, coords, api_key)
     r = requests.get(GOOGLE_API_URL, params=params, timeout=timeout)
     if r.status_code != 200:
         raise RuntimeError(
@@ -701,7 +709,100 @@ def fetch_serp_google_api(query, city, api_key, timeout=120, latlng=None):
     # Tests: test_booth_empty_is_couldnt_check.py.
     if not d.get("organic_results"):
         raise RuntimeError("search came back with an empty page one")
-    return corrected_results.apply(d, corrected)
+    return drop_paid(d)
+
+
+def drop_paid(d):
+    """ScrapingBee's page without the map cards Google sold, and paid_checked saying whether that could be told.
+
+    Its list gives a sold card a map position like any other: "cemetery Glendale CA", 2026-12-16, put the Forest Lawn Museum
+    ad #1 and printed Grand View Memorial Park #3 where it is #2 (ops/receipts/20261216T105220_grand-view-map-looks.txt).
+    Google's page prints "Sponsored" right before the sold card's name, so that is what is read. A card whose name is not
+    on the page at all cannot be told either way: paid_checked is False. The page itself is not kept (1 MB)."""
+    text = re.sub(r"<(script|style)\b.*?</\1>", "", d.pop("html", None) or "", flags=re.S | re.I)
+    text = " ".join(html.unescape(re.sub(r"<[^>]+>", " ", text)).split())
+    cards = d.get("local_results") or []
+    names = [" ".join((c.get("title") or "").split()) for c in cards]
+    d["paid_checked"] = bool(text) and all(n and n in text for n in names)
+    sold = set()
+    for m in re.finditer(r"\bSponsored (?!results?\b)", text):
+        after = text[m.end():m.end() + 200]
+        hit = max((n for n in names if n and after.startswith(n)), key=len, default=None)     # "Forest Lawn" vs "... Museum"
+        if hit:
+            sold.add(hit)
+    if sold:
+        left, gone = [], set()
+        for c, n in zip(cards, names):
+            if n in sold and n not in gone:          # the first card of that name; the same firm's real card below it stays
+                gone.add(n)
+                continue
+            left.append(dict(c, position=len(left) + 1))
+        d["local_results"] = left
+    return d
+
+
+SCAN_S = 75          # one search, both suppliers: 8 seconds, then ScrapingBee's usual 50 to 60. A few searches stall at both
+                     # suppliers for minutes (2026-12-16): they read couldn't check rather than hold the rep
+BACKUP_S = 8         # DataForSEO answers in 3 to 7 seconds when it will; after this the ScrapingBee page is started too
+
+
+def fetch_booth(query, city, api_key, latlng=None):
+    """One booth search: DataForSEO first, ScrapingBee when DataForSEO refuses it or has not answered in BACKUP_S (Welton
+    2026-12-16). DataForSEO is still asked until one of them answers, and the first answer is used: some searches it refuses
+    for minutes at a time (82 of 82 tries, "home health agency Broken Arrow OK", 2026-12-16). Both failing raises: couldn't
+    check, never "not found".
+
+    A ScrapingBee page never proves its regular results, so a miss on it is couldn't check (corrected_results.proven). Its
+    map counts only when Google's "Sponsored" labels could be read (drop_paid); otherwise the map is couldn't check."""
+    coords = tuple(latlng) if latlng else town_coords(city)
+    if not coords:
+        raise RuntimeError("geocode failed for %r; refusing to run an untargeted search "
+                           "and report it as a city result" % (city,))
+    end = time.monotonic() + SCAN_S
+    news, got, lock = threading.Event(), {}, threading.Lock()
+
+    def run(name, buy):
+        try:
+            got[name] = buy()
+        except Exception as e:                                           # noqa: BLE001  any failure is couldn't check
+            got[name] = e
+        news.set()
+
+    def bee():
+        with lock:
+            if got.get("bee_started"):
+                return
+            got["bee_started"] = True
+        threading.Thread(target=run, daemon=True, args=(
+            "bee", lambda: _bee_page(query, coords, api_key, max(5, end - time.monotonic())))).start()
+
+    threading.Thread(target=run, daemon=True, args=("dfs", lambda: corrected_results.page(
+        query, coords[0], coords[1], api_key, SCAN_S, refused=bee,
+        stop=lambda: isinstance(got.get("bee"), dict)))).start()
+    backup_at = time.monotonic() + BACKUP_S
+    while time.monotonic() < end:
+        wait = end if got.get("bee_started") else min(end, backup_at)
+        if not news.wait(max(0, wait - time.monotonic())):
+            bee()
+            continue
+        news.clear()
+        dfs, page = got.get("dfs"), got.get("bee")
+        if isinstance(dfs, dict):
+            return dfs
+        if isinstance(dfs, Exception):
+            bee()
+        if isinstance(page, dict):
+            return dict(page, repaired=0, page_from="ScrapingBee",
+                        local_results=page.get("local_results") if page.get("paid_checked") else [],
+                        not_corrected=str(dfs or "DataForSEO had not answered")[:160])
+        if isinstance(dfs, Exception) and isinstance(page, Exception):
+            raise RuntimeError("both suppliers failed: %s; %s" % (dfs, page))
+    raise RuntimeError("no supplier answered in %d seconds" % SCAN_S)
+
+
+# What a scan's searches go through. The Email 6 runner puts its own page keeper here (email6/serp_read_keeper.py): the
+# email cards rest on the town line, which only the ScrapingBee page prints.
+search_page = fetch_booth
 
 
 def _host(v):
@@ -844,7 +945,7 @@ def run_google_api(business, domain, city, queries, api_key, own_cids=(), latlng
     }
     for q in queries:
         try:
-            d = fetch_serp_google_api(q, city, api_key, latlng=latlng)
+            d = search_page(q, city, api_key, latlng=latlng)
             rank, results = organic_from_api(d, business, domain, phones, street=street)
             out["queries"].append({
                 "query": q,
@@ -858,11 +959,14 @@ def run_google_api(business, domain, city, queries, api_key, own_cids=(), latlng
                 "ads": ads_from_api(d),
                 # An empty pack gets a second opinion before anything is
                 # said about it. See confirm_empty_pack.
-                "local_pack": (door_pack(d, business, own_cids) if latlng else confirm_empty_pack(
+                # A booth page (page_from) gets none: the second path cannot tell a sold card from a map position
+                # (fetch_booth, 2026-12-16), so an empty map there is unconfirmed.
+                "local_pack": (door_pack(d, business, own_cids) if latlng or d.get("page_from") else confirm_empty_pack(
                     q, city, api_key, d, business, own_cids)[0]),
                 # Google's own view of where it searched from. Recorded so a
                 # mis-targeted run is auditable after the fact.
                 "resolved_location": (d.get("meta_data") or {}).get("location"),
+                "page_from": d.get("page_from"),
             })
         except Exception as e:
             out["queries"].append({

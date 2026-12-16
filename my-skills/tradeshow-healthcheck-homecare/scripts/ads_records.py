@@ -6,6 +6,9 @@ ads on 4 of them, so ads came off the booth sheet. Google's Ads Transparency Cen
 ads Google has shown in the US in the last 30 days that point to a website. Read through ScrapingBee, it agreed with
 Chrome on all 7 businesses with a website of their own (ops/receipts/20261022T073038_ads-source-test.txt).
 
+2026-12-16, replacing the wording below: an empty record prints "Couldn't confirm whether they run Google ads", never "no
+ads". Ads to another address are invisible here, and 1 in 25 listings names a website that is not the one in use.
+
 What it measures is ads pointing at THEIR WEBSITE'S DOMAIN, so that is all the sheet says (Welton: "Google's ad records
 show no ads for their website in the last 30 days"). A business advertising to a landing page on another domain is
 invisible to it. A website on a host many businesses share (a franchise's or Dignity Memorial's site, Facebook,
@@ -121,7 +124,9 @@ def line(rec):
     """The one line the sheet, the screen and the live log print."""
     s = (rec or {}).get("status")
     if s == NONE_ON_RECORD:
-        return "Google's ad records show no ads for their website in the last 30 days."
+        # Never "no ads" (Welton 2026-12-16: "the sheet must never state or imply that a business has no ads running ...
+        # or say ads could not be confirmed"). The records see only ads pointing at this one domain.
+        return "Couldn't confirm whether they run Google ads"
     if s == READ:
         return "Google's ad records show ads for their website in the last 30 days."
     if s == SHARED:

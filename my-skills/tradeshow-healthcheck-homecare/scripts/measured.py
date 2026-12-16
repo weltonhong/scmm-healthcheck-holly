@@ -226,6 +226,10 @@ def page_verdict(url_or_host, their_site):
 def organic_text(row):
     """What an organic row says when it cannot give a rank."""
     maybe = (row or {}).get("organic_maybe")
+    if maybe and not failed(row) and row.get("organic_error") == OTHER_SITE:
+        return "Couldn't confirm: #%s may be their own website (not the address on their Google listing)" % maybe
+    if maybe and not failed(row) and row.get("organic_error") == FORWARDED:
+        return "Couldn't confirm: #%s is the website their Google listing forwards to" % maybe
     if maybe and not failed(row):
         return "Couldn't confirm: #%s is a page on their company's website" % maybe
     return "Couldn't check this search"
@@ -265,6 +269,68 @@ def other_site(results, business, their_site, place=""):
                 and not on_their_site(host, their_site):
             return r.get("position")
     return None
+
+
+# WHERE THEIR LISTING'S WEBSITE REALLY LEADS (Welton 2026-12-16: "he wants the booth at 21 of 21"). other_site looks for a word
+# of their name in the address. Five of the 21 had none to find: the new address is initials (cfhprospect.com, thescfh.com,
+# sfhkc.com) or only the town and trade words (northportfuneralservice.net, communityfuneralhomebeulaville.com). All five
+# listings simply FORWARD there. So before a miss prints, their listing's website is opened once and followed. A website
+# that does not answer at all leads nowhere we can see, so a miss beside it is couldn't check.
+FORWARDED = "a page-one website is the one their Google listing forwards to"
+NO_ANSWER = "the website on their Google listing did not answer, so whether another page-one website is theirs is unknown"
+_META_GO = re.compile(r"<meta[^>]+http-equiv=[\"']?refresh[^>]+url=\s*[\"']?([^\"'>\s]+)", re.I)
+
+
+def leads_to(website, get=None, timeout=10):
+    """The address their listing's website ends at (the same address when it forwards nowhere), or None when nothing
+    answered. BOOTH_FOLLOW_SITES=off (the tests) opens nothing."""
+    import os
+    import requests
+    if get is None:
+        if (os.environ.get("BOOTH_FOLLOW_SITES") or "").lower() == "off":
+            return website
+        get = requests.get
+    host = _site(website)
+    first = website if "://" in website else "https://" + website
+    for url in (first, "http://" + host if first.startswith("https") else "https://" + host):
+        try:
+            for _ in range(3):
+                r = get(url, timeout=timeout, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"})
+                go = _META_GO.search((r.text or "")[:20000])
+                if not go or _site(r.url) != host:
+                    break
+                url = urllib.parse.urljoin(r.url, go.group(1))
+                if _site(url) == host:
+                    break
+            return r.url
+        except requests.RequestException:
+            continue
+    return None
+
+
+def follow_miss(row, results, their_site, leads):
+    """A miss that counts, checked against where their listing's website leads. leads() is asked only when it matters.
+    Changes the row's organic_error / organic_maybe in place and returns it."""
+    if not their_site or failed(row) or row.get("rank") or row.get("organic_error") or row.get("organic_maybe"):
+        return row
+    end = leads()
+    if end is None:
+        row["organic_error"] = NO_ANSWER
+    elif _site(end) != _site(their_site):
+        from shared_hosts import SHARED_HOSTS
+        h = _site(end)
+        shared = h in SHARED_HOSTS or any(h.endswith("." + x) for x in SHARED_HOSTS)
+        for r in results or []:
+            if r.get("hidden") or not on_their_site(r.get("domain") or r.get("url"), end):
+                continue
+            # On a site many businesses share (Facebook, a chain's) only their own page is theirs; another page on it
+            # is couldn't check, with no position.
+            theirs = not shared or (_url_path(end) and page_verdict(r.get("url"), end) == THEM)
+            row.update(organic_error=FORWARDED, organic_maybe=r.get("position") if theirs else None)
+            if theirs:
+                break
+    return row
 
 
 def organic_unread(rank, results, their_site, list_confirmed=False, business="", place=""):
